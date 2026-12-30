@@ -6,6 +6,16 @@ All notable changes to this project are documented here. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `cloudflare.comment` sets the format of the comment on managed records, with the
+  placeholders `{instance}` (required), `{service}`, `{router}`, `{provider}`, `{host}`
+  and `{mode}`. Records whose comment fits the format are this instance's. The default
+  is the existing marker, so nothing changes unless you set it; records with the default
+  marker stay owned after a change and are rewritten to the new format.
+- Updates now also happen when only a managed record's comment differs, and the log
+  line shows the comment change.
+
 ### Changed
 
 - CI and the release workflow now test against Traefik v3.8.0 and Yaegi v0.16.3 (was

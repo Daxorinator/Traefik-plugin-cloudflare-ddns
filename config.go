@@ -89,6 +89,11 @@ type CloudflareConfig struct {
 	AccountID string `json:"accountId,omitempty" yaml:"accountId,omitempty"`
 	// InstanceID marks records created by this Traefik instance. Default: traefik.
 	InstanceID string `json:"instanceId,omitempty" yaml:"instanceId,omitempty"`
+	// Comment is the format of the comment on every managed record. It must
+	// contain {instance}; see comment.go for the placeholders. Records whose
+	// comment matches the format (or the default marker) are this instance's.
+	// Default: "managed-by=cfsync instance={instance}".
+	Comment string `json:"comment,omitempty" yaml:"comment,omitempty"`
 	// APIURL overrides the Cloudflare API base URL (for testing).
 	APIURL string `json:"apiUrl,omitempty" yaml:"apiUrl,omitempty"`
 }
@@ -228,6 +233,7 @@ type settings struct {
 	cfURL      string
 	zones      map[string]bool
 	instanceID string
+	comment    *commentFormat
 
 	ipv4       bool
 	ipv6       bool
@@ -390,6 +396,9 @@ func (c *Config) validate() (*settings, error) {
 	}
 	if strings.ContainsAny(s.instanceID, " =") {
 		return nil, fmt.Errorf("cloudflare.instanceId must not contain spaces or '=': %q", s.instanceID)
+	}
+	if s.comment, err = parseCommentFormat(c.Cloudflare.Comment, s.instanceID); err != nil {
+		return nil, fmt.Errorf("cloudflare.comment: %w", err)
 	}
 
 	for _, src := range c.DDNS.IPSources {
