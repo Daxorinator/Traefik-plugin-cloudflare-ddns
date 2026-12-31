@@ -8,11 +8,13 @@ import (
 
 func TestParseCommentFormat(t *testing.T) {
 	bad := map[string]string{
-		"{service} @ server":   "must contain {instance}",
-		"{nope} {instance}":    "unknown placeholder {nope}",
-		"{instance} {service":  "unclosed '{'",
-		"{instance} service}":  "unmatched '}'",
-		"{instance} {Service}": "unknown placeholder {Service}",
+		"{service} @ server":                   "must contain {instance}",
+		"{nope} {instance}":                    "unknown placeholder {nope}",
+		"{instance} {service":                  "unclosed '{'",
+		"{instance} service}":                  "unmatched '}'",
+		"{instance} {Service}":                 "unknown placeholder {Service}",
+		"{instance} { {service}":               "unclosed '{'",
+		strings.Repeat("x", 96) + "{instance}": "can never fit",
 		// Without a separator, instance "a" would match "a-b"'s comments.
 		"{instance}-{service}":        "{instance} and {service} need a space",
 		"{router}/{instance}":         "{instance} and {router} need a space",
@@ -162,6 +164,26 @@ func TestPlanCustomComment(t *testing.T) {
 		}
 	})
 
+	t.Run("{host} scopes pruning to the record's own name", func(t *testing.T) {
+		byHost := func(c *Config) {
+			c.Cloudflare.InstanceID = "astro"
+			c.Cloudflare.Comment = "{host} via {instance}"
+		}
+		_, got := runTunnelPlan(t, byHost, planInput{Targets: tunnelTargets("i.example.com"),
+			Records: records(cname("i.example.com", "i.example.com via astro"), cname("gone.example.com", "gone.example.com via astro"),
+				cname("copied.example.com", "i.example.com via astro"))})
+		expect(t, got, "pending-delete gone.example.com "+testTarget)
+	})
+
+	t.Run("router, provider and mode are rendered", func(t *testing.T) {
+		c := testConfig()
+		c.Cloudflare.Comment = "{mode}:{provider}:{router} @ {instance}"
+		tg := target{Host: "i.example.com", Mode: modeTunnel, Routers: []string{"blog@docker"}, Providers: []string{"docker"}}
+		if got, fits := recordComment(tg, mustSettings(t, c)); got != "tunnel:docker:blog@docker @ traefik" || !fits {
+			t.Errorf("comment = %q, fits = %t", got, fits)
+		}
+	})
+
 	t.Run("other record types are never owned", func(t *testing.T) {
 		txt := foreign("TXT", "note.example.com", "v=1")
 		txt.Comment = "verification @ astro"
@@ -281,6 +303,31 @@ func TestEndToEndComment(t *testing.T) {
 	expect(t, e.tick(15*time.Minute), "delete app.example.com 203.0.113.99")
 }
 
+// A service change that doesn't alter any comment must not call Cloudflare.
+func TestServiceRenameWithoutCommentChange(t *testing.T) {
+	e := newE2E(t, nil)
+	app := rt("app@docker", "websecure", "Host(`app.example.com`)")
+	nas := rt("nas@file", "lan", "Host(`nas.example.com`)") // mode none
+	e.traefik.set(withService(app, "app"), withService(nas, "nas"))
+	e.tick(0)
+	last := e.p.lastReconcile
+	e.traefik.set(withService(app, "renamed"), withService(nas, "nas"))
+	expect(t, e.tick(30*time.Second))
+	if !e.p.lastReconcile.Equal(last) {
+		t.Error("reconciled with the default format although no comment changed")
+	}
+
+	e = newE2E(t, customComment)
+	e.traefik.set(withService(app, "app"), withService(nas, "nas"))
+	e.tick(0)
+	last = e.p.lastReconcile
+	e.traefik.set(withService(app, "app"), withService(nas, "renamed"))
+	expect(t, e.tick(30*time.Second))
+	if !e.p.lastReconcile.Equal(last) {
+		t.Error("reconciled for a host that isn't published")
+	}
+}
+
 func TestCollectHostsServices(t *testing.T) {
 	s := mustSettings(t, testConfig())
 	routers := []router{
@@ -302,6 +349,15 @@ func TestCollectHostsServices(t *testing.T) {
 	v := commentValues(targets[0], "astro")
 	if v["service"] != "files,i" || v["provider"] != "docker,file" || v["router"] != "external-i@docker,extra@file,internal-i@docker" {
 		t.Errorf("comment values = %v", v)
+	}
+}
+
+func TestLongInstanceIDWithDefaultComment(t *testing.T) {
+	c := testConfig()
+	c.Cloudflare.InstanceID = strings.Repeat("i", 80)
+	s := mustSettings(t, c)
+	if got, fits := recordComment(target{Host: "a.example.com", Mode: modeDDNS}, s); got != ownerComment(s.instanceID) || !fits {
+		t.Errorf("comment = %q, fits = %t", got, fits)
 	}
 }
 

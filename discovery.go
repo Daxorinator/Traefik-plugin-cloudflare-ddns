@@ -183,7 +183,7 @@ func collectHosts(routers []router, s *settings) ([]discoveredHost, []string) {
 			if !containsString(byHost[h], r.Name) {
 				byHost[h] = append(byHost[h], r.Name)
 			}
-			if svc, _ := splitProviderName(r.Service); svc != "" && !containsString(services[h], svc) {
+			if svc := stripProvider(r.Service); svc != "" && !containsString(services[h], svc) {
 				services[h] = append(services[h], svc)
 			}
 			if r.Provider != "" && !containsString(providers[h], r.Provider) {

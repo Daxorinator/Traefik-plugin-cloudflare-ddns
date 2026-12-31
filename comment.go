@@ -71,6 +71,9 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 			return nil, fmt.Errorf("unclosed '{' in %q", format)
 		}
 		name := rest[open+1 : open+end]
+		if strings.Contains(name, "{") {
+			return nil, fmt.Errorf("unclosed '{' in %q", format)
+		}
 		if !commentFields[name] {
 			return nil, fmt.Errorf("unknown placeholder {%s} in %q (known: %s)", name, format, knownCommentFields())
 		}
@@ -79,11 +82,16 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 	}
 
 	hasInstance, hasHost := false, false
+	fixed := 0 // characters in every comment, whatever the host
 	for _, p := range cf.parts {
 		if strings.Contains(p.literal, "}") {
 			return nil, fmt.Errorf("unmatched '}' in %q", format)
 		}
-		hasInstance = hasInstance || p.field == "instance"
+		fixed += utf8.RuneCountInString(p.literal)
+		if p.field == "instance" {
+			hasInstance = true
+			fixed += utf8.RuneCountInString(instanceID)
+		}
 		hasHost = hasHost || p.field == "host"
 	}
 	if !hasInstance {
@@ -92,6 +100,13 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 	if field := cf.touchesInstance(); field != "" {
 		return nil, fmt.Errorf("{instance} and {%s} need a space or '=' between them in %q, "+
 			"so instance \"a\" can't claim the records of \"a-b\"", field, format)
+	}
+
+	// The default marker is exempt: it was never limited, and paid zones allow
+	// longer comments.
+	if !cf.isDefault && fixed > maxCommentLength {
+		return nil, fmt.Errorf("%q can never fit Cloudflare's %d-character limit: its fixed text and {instance} already take %d",
+			format, maxCommentLength, fixed)
 	}
 
 	// Compile once even with {host}, so a bad pattern is a configuration error.
@@ -228,10 +243,10 @@ func cleanCommentValue(v string) string {
 	}, v)
 }
 
-// splitProviderName splits Traefik's "name@provider" form.
-func splitProviderName(qualified string) (string, string) {
+// stripProvider removes the provider from Traefik's "name@provider" form.
+func stripProvider(qualified string) string {
 	if i := strings.LastIndexByte(qualified, '@'); i >= 0 {
-		return qualified[:i], qualified[i+1:]
+		return qualified[:i]
 	}
-	return qualified, ""
+	return qualified
 }

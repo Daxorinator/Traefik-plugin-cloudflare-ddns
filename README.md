@@ -234,7 +234,8 @@ written as `-`.
   rewritten on the next poll. With the default format, text you add after the marker is
   left alone until the record itself needs an update.
 - **Length:** Cloudflare limits comments to 100 characters on Free zones. A host whose
-  comment would be longer gets the default marker instead, and this is logged.
+  comment would be longer gets the default marker instead, and this is logged. A format
+  whose fixed text alone is too long is rejected at startup.
 
 ## Configuration
 
