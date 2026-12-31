@@ -207,19 +207,27 @@ cloudflare:
 | `{mode}` | `ddns` or `tunnel` |
 
 Several values (a host served by more than one router) are joined with commas, sorted. In
-service, router and provider names, spaces and `=` are written as `_`; a missing value is
-written as `-`.
+service, router and provider names, spaces, `=` and control characters are written as `_`;
+a missing value is written as `-`.
+
+The safest formats keep the default marker and add to it, for example
+`managed-by=cfsync instance={instance} {service}`. They can't be mistaken for a comment you
+wrote yourself, can be changed freely, and older versions of the plugin recognise them too.
+For shorter formats like the one above, mind the following, and try them with
+`dryRun: true` first: with `prune` on, a record that fits the format but whose host Traefik
+doesn't serve is deleted.
 
 - **Ownership:** a record is this instance's when it is an `A`, `AAAA` or `CNAME` record
   and its comment fits the format, with this instance's ID, the record's own hostname and
   any service, router and provider. That includes records you made by hand, so pick a
   format you wouldn't write yourself on other records.
 - **Several instances on one account:** use the same format on all of them, with different
-  `instanceId`s. `{instance}` must be separated from `{service}`, `{router}` and
+  `instanceId`s. With mixed formats, a service named like another instance could make its
+  record look like that instance's. `{instance}` must be separated from `{service}`, `{router}` and
   `{provider}` by a space or `=`, so that instance `home` can't mistake the records of
   `home-2` for its own. Formats like `{instance}-{service}` are rejected.
 - **Changing the format:** records with the default marker always stay owned and are
-  rewritten. When you change from one custom format to another, or back to the default,
+  rewritten. When you change from a format without it to any other, or back to the default,
   list the old one in `cloudflare.previousComments` until the records have been rewritten.
   Otherwise they count as someone else's and are neither updated nor pruned:
 

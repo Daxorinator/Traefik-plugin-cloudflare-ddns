@@ -9,6 +9,7 @@ import (
 	"os"
 	"strings"
 	"time"
+	"unicode"
 )
 
 // Config is the plugin configuration, set under providers.plugin.<name> in
@@ -399,8 +400,8 @@ func (c *Config) validate() (*settings, error) {
 	if s.instanceID == "" {
 		s.instanceID = defaultInstanceID
 	}
-	if strings.ContainsAny(s.instanceID, " =") {
-		return nil, fmt.Errorf("cloudflare.instanceId must not contain spaces or '=': %q", s.instanceID)
+	if strings.IndexFunc(s.instanceID, func(r rune) bool { return r == '=' || unicode.IsSpace(r) || unicode.IsControl(r) }) >= 0 {
+		return nil, fmt.Errorf("cloudflare.instanceId must not contain whitespace or '=': %q", s.instanceID)
 	}
 	if s.comment, err = parseCommentFormat(c.Cloudflare.Comment, s.instanceID); err != nil {
 		return nil, fmt.Errorf("cloudflare.comment: %w", err)

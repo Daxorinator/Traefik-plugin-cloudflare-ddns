@@ -51,8 +51,8 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 	if format == "" {
 		format = defaultCommentFormat
 	}
-	if strings.ContainsAny(format, "\r\n") {
-		return nil, errors.New("must be a single line")
+	if strings.IndexFunc(format, unicode.IsControl) >= 0 {
+		return nil, fmt.Errorf("must not contain line breaks, tabs or other control characters: %q", format)
 	}
 	cf := &commentFormat{instanceID: instanceID, isDefault: format == defaultCommentFormat}
 	rest := format
@@ -203,9 +203,9 @@ func (cf *commentFormat) owns(comment, name string) bool {
 }
 
 // recordComment returns the comment for a target's records in zone z. If the
-// configured format gives one too long for the zone's plan, it returns the default marker and false:
-// a comment must never keep a host from being published, and the marker is
-// always recognised as this instance's.
+// configured format gives one too long for the zone's plan, it returns the
+// default marker and false: a comment must never keep a host from being
+// published, and the marker is always recognised as this instance's.
 func recordComment(t target, z zone, s *settings) (string, bool) {
 	comment := s.comment.render(commentValues(t, s.instanceID))
 	if !s.comment.isDefault && utf8.RuneCountInString(comment) > z.commentLimit() {
@@ -227,14 +227,15 @@ func commentValues(t target, instanceID string) map[string]string {
 }
 
 // cleanCommentValue replaces the characters that separate {instance} from
-// other values (see touchesInstance). An empty value becomes "-", so a comment
-// never starts or ends with a space.
+// other values (see touchesInstance), and control characters, which Cloudflare
+// may reject. An empty value becomes "-", so a comment never starts or ends
+// with a space.
 func cleanCommentValue(v string) string {
 	if v == "" {
 		return "-"
 	}
 	return strings.Map(func(r rune) rune {
-		if r == '=' || unicode.IsSpace(r) {
+		if r == '=' || unicode.IsSpace(r) || unicode.IsControl(r) {
 			return '_'
 		}
 		return r

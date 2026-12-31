@@ -15,7 +15,7 @@ func TestParseCommentFormat(t *testing.T) {
 		"{instance} {Service}":                  "unknown placeholder {Service}",
 		"{instance} { {service}":                "unclosed '{'",
 		strings.Repeat("x", 496) + "{instance}": "can never fit",
-		"{service}\n{instance}":                 "single line",
+		"{service}\n{instance}":                 "line breaks",
 		// Without a separator, instance "a" would match "a-b"'s comments.
 		"{instance}-{service}":        "{instance} and {service} need a space",
 		"{router}/{instance}":         "{instance} and {router} need a space",
@@ -395,6 +395,36 @@ func TestLongInstanceIDWithDefaultComment(t *testing.T) {
 	if got, fits := recordComment(target{Host: "a.example.com", Mode: modeDDNS}, zoneCom, s); got != ownerComment(s.instanceID) || !fits {
 		t.Errorf("comment = %q, fits = %t", got, fits)
 	}
+}
+
+func TestControlCharacters(t *testing.T) {
+	if got := cleanCommentValue("a b=c\td\ne\x00f\x7f"); got != "a_b_c_d_e_f_" {
+		t.Errorf("cleaned value = %q", got)
+	}
+	for _, id := range []string{"a b", "a=b", "a\tb", "a\nb", "a\u00a0b", "a\x00b"} {
+		c := testConfig()
+		c.Cloudflare.InstanceID = id
+		if _, err := c.validate(); err == nil || !strings.Contains(err.Error(), "cloudflare.instanceId") {
+			t.Errorf("instanceId %q: error = %v", id, err)
+		}
+	}
+}
+
+// A format that keeps the default marker can be changed without listing it in
+// previousComments.
+func TestFormatKeepingDefaultMarker(t *testing.T) {
+	use := func(format string) func(*Config) {
+		return func(c *Config) { c.Cloudflare.InstanceID, c.Cloudflare.Comment = "astro", format }
+	}
+	in := planInput{Targets: withServices(tunnelTargets("i.example.com"), "i")}
+	res, _ := runTunnelPlan(t, use("managed-by=cfsync instance={instance} {service}"), in)
+	old := res.Actions[0].Record
+	if old.Comment != "managed-by=cfsync instance=astro i" {
+		t.Fatalf("comment = %q", old.Comment)
+	}
+	in.Records = map[string][]dnsRecord{"z1": {old}}
+	_, got := runTunnelPlan(t, use("{service} @ {instance}"), in)
+	expect(t, got, "update i.example.com "+testTarget)
 }
 
 func TestConfigRejectsBadComment(t *testing.T) {
