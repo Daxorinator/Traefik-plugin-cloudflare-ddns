@@ -233,9 +233,10 @@ written as `-`.
 - **Updates:** a comment that changes, for example because a service was renamed, is
   rewritten on the next poll. With the default format, text you add after the marker is
   left alone until the record itself needs an update.
-- **Length:** Cloudflare limits comments to 100 characters on Free zones. A host whose
-  comment would be longer gets the default marker instead, and this is logged. A format
-  whose fixed text alone is too long is rejected at startup.
+- **Length:** Cloudflare allows 100 characters on Free zones and 500 on Pro, Business and
+  Enterprise. The plugin uses each zone's own limit, or 100 if Cloudflare doesn't report
+  the plan. A host whose comment would be longer gets the default marker instead, and this
+  is logged.
 
 ## Configuration
 

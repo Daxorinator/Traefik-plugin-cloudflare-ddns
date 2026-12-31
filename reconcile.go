@@ -147,10 +147,10 @@ func plan(in planInput, s *settings) planResult {
 		}
 		records := in.Records[z.ID]
 
-		comment, fits := recordComment(t, s)
+		comment, fits := recordComment(t, z, s)
 		if !fits {
-			res.Notes = append(res.Notes, fmt.Sprintf("%s: cloudflare.comment gives more than %d characters; using %q instead",
-				t.Host, maxCommentLength, comment))
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: cloudflare.comment gives more than the %d characters zone %s allows; using %q instead",
+				t.Host, z.commentLimit(), z.Name, comment))
 		}
 
 		if t.Mode == modeDDNS {

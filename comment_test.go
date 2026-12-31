@@ -8,13 +8,14 @@ import (
 
 func TestParseCommentFormat(t *testing.T) {
 	bad := map[string]string{
-		"{service} @ server":                   "must contain {instance}",
-		"{nope} {instance}":                    "unknown placeholder {nope}",
-		"{instance} {service":                  "unclosed '{'",
-		"{instance} service}":                  "unmatched '}'",
-		"{instance} {Service}":                 "unknown placeholder {Service}",
-		"{instance} { {service}":               "unclosed '{'",
-		strings.Repeat("x", 96) + "{instance}": "can never fit",
+		"{service} @ server":                    "must contain {instance}",
+		"{nope} {instance}":                     "unknown placeholder {nope}",
+		"{instance} {service":                   "unclosed '{'",
+		"{instance} service}":                   "unmatched '}'",
+		"{instance} {Service}":                  "unknown placeholder {Service}",
+		"{instance} { {service}":                "unclosed '{'",
+		strings.Repeat("x", 496) + "{instance}": "can never fit",
+		"{service}\n{instance}":                 "single line",
 		// Without a separator, instance "a" would match "a-b"'s comments.
 		"{instance}-{service}":        "{instance} and {service} need a space",
 		"{router}/{instance}":         "{instance} and {router} need a space",
@@ -148,7 +149,7 @@ func TestPlanCustomComment(t *testing.T) {
 		if c := res.Actions[0].Record.Comment; c != ownerComment("astro") {
 			t.Errorf("comment = %q", c)
 		}
-		if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "more than 100 characters") {
+		if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "more than the 100 characters zone example.com allows") {
 			t.Errorf("notes = %q", res.Notes)
 		}
 		in.Records = records(cname("i.example.com", ownerComment("astro")))
@@ -179,7 +180,7 @@ func TestPlanCustomComment(t *testing.T) {
 		c := testConfig()
 		c.Cloudflare.Comment = "{mode}:{provider}:{router} @ {instance}"
 		tg := target{Host: "i.example.com", Mode: modeTunnel, Routers: []string{"blog@docker"}, Providers: []string{"docker"}}
-		if got, fits := recordComment(tg, mustSettings(t, c)); got != "tunnel:docker:blog@docker @ traefik" || !fits {
+		if got, fits := recordComment(tg, zoneCom, mustSettings(t, c)); got != "tunnel:docker:blog@docker @ traefik" || !fits {
 			t.Errorf("comment = %q, fits = %t", got, fits)
 		}
 	})
@@ -290,7 +291,7 @@ func TestEndToEndComment(t *testing.T) {
 	e.ip.set("203.0.113.99")
 	expect(t, e.tick(5*time.Minute), "update app.example.com 203.0.113.99")
 	comment(ownerComment("astro"))
-	if !strings.Contains(e.out.String(), "note: app.example.com: cloudflare.comment gives more than 100 characters") {
+	if !strings.Contains(e.out.String(), "note: app.example.com: cloudflare.comment gives more than the 100 characters zone example.com allows") {
 		t.Errorf("fallback not logged:\n%s", e.out.String())
 	}
 
@@ -352,11 +353,46 @@ func TestCollectHostsServices(t *testing.T) {
 	}
 }
 
+func TestCommentLimitFollowsZonePlan(t *testing.T) {
+	for plan, want := range map[string]int{"": 100, "free": 100, "something_new": 100, "pro": 500, "Business": 500, "enterprise": 500} {
+		z := zone{Plan: zonePlan{LegacyID: plan}}
+		if got := z.commentLimit(); got != want {
+			t.Errorf("plan %q: limit = %d, want %d", plan, got, want)
+		}
+	}
+
+	// The same long comment in a Pro and a Free zone, through the API client.
+	e := newE2E(t, customComment)
+	e.cf.zones[0].Plan.LegacyID = "pro"
+	e.cf.zones[1].Plan.LegacyID = "free"
+	long := strings.Repeat("s", 200)
+	e.traefik.set(
+		withService(rt("a@docker", "websecure", "Host(`a.example.com`)"), long),
+		withService(rt("b@docker", "websecure", "Host(`b.example.net`)"), long),
+	)
+	expect(t, e.tick(0), "create a.example.com 203.0.113.10", "create b.example.net 203.0.113.10")
+	if got := e.cf.records("z1")[0].Comment; got != long+" @ astro" {
+		t.Errorf("Pro zone comment = %q", got)
+	}
+	if got := e.cf.records("z2")[0].Comment; got != ownerComment("astro") {
+		t.Errorf("Free zone comment = %q", got)
+	}
+	expect(t, e.tick(time.Hour))
+
+	// Over the paid limit the marker is used there too.
+	e.traefik.set(withService(rt("a@docker", "websecure", "Host(`a.example.com`)"), strings.Repeat("s", 493)),
+		withService(rt("b@docker", "websecure", "Host(`b.example.net`)"), long))
+	expect(t, e.tick(30*time.Second), "update a.example.com 203.0.113.10")
+	if got := e.cf.records("z1")[0].Comment; got != ownerComment("astro") {
+		t.Errorf("Pro zone comment over 500 = %q", got)
+	}
+}
+
 func TestLongInstanceIDWithDefaultComment(t *testing.T) {
 	c := testConfig()
 	c.Cloudflare.InstanceID = strings.Repeat("i", 80)
 	s := mustSettings(t, c)
-	if got, fits := recordComment(target{Host: "a.example.com", Mode: modeDDNS}, s); got != ownerComment(s.instanceID) || !fits {
+	if got, fits := recordComment(target{Host: "a.example.com", Mode: modeDDNS}, zoneCom, s); got != ownerComment(s.instanceID) || !fits {
 		t.Errorf("comment = %q, fits = %t", got, fits)
 	}
 }

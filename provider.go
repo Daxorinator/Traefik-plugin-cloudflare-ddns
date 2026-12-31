@@ -417,8 +417,7 @@ func stateKey(ip string, targets []target, s *settings) string {
 			b.WriteString("(dns-only)")
 		}
 		if t.Mode == modeDDNS || t.Mode == modeTunnel {
-			comment, _ := recordComment(t, s)
-			b.WriteString("#" + comment)
+			b.WriteString("#" + s.comment.render(commentValues(t, s.instanceID)))
 		}
 	}
 	return b.String()

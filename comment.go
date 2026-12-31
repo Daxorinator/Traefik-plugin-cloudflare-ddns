@@ -14,10 +14,6 @@ import (
 // created before comments were configurable keep their exact comment.
 const defaultCommentFormat = ownerTag + " instance={instance}"
 
-// maxCommentLength is Cloudflare's limit, in characters, on Free zones; longer
-// comments are rejected by the API.
-const maxCommentLength = 100
-
 // Placeholders a comment format may use.
 var commentFields = map[string]bool{
 	"instance": true, // cloudflare.instanceId
@@ -54,6 +50,9 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 	format = strings.TrimSpace(format)
 	if format == "" {
 		format = defaultCommentFormat
+	}
+	if strings.ContainsAny(format, "\r\n") {
+		return nil, errors.New("must be a single line")
 	}
 	cf := &commentFormat{instanceID: instanceID, isDefault: format == defaultCommentFormat}
 	rest := format
@@ -102,11 +101,10 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 			"so instance \"a\" can't claim the records of \"a-b\"", field, format)
 	}
 
-	// The default marker is exempt: it was never limited, and paid zones allow
-	// longer comments.
-	if !cf.isDefault && fixed > maxCommentLength {
+	// Zones on the Free plan have a lower limit; see recordComment.
+	if fixed > paidCommentLength {
 		return nil, fmt.Errorf("%q can never fit Cloudflare's %d-character limit: its fixed text and {instance} already take %d",
-			format, maxCommentLength, fixed)
+			format, paidCommentLength, fixed)
 	}
 
 	// Compile once even with {host}, so a bad pattern is a configuration error.
@@ -204,13 +202,13 @@ func (cf *commentFormat) owns(comment, name string) bool {
 	return owner.MatchString(comment)
 }
 
-// recordComment returns the comment for a target's records. If the configured
-// format gives one that is too long, it returns the default marker and false:
+// recordComment returns the comment for a target's records in zone z. If the
+// configured format gives one too long for the zone's plan, it returns the default marker and false:
 // a comment must never keep a host from being published, and the marker is
 // always recognised as this instance's.
-func recordComment(t target, s *settings) (string, bool) {
+func recordComment(t target, z zone, s *settings) (string, bool) {
 	comment := s.comment.render(commentValues(t, s.instanceID))
-	if !s.comment.isDefault && utf8.RuneCountInString(comment) > maxCommentLength {
+	if !s.comment.isDefault && utf8.RuneCountInString(comment) > z.commentLimit() {
 		return ownerComment(s.instanceID), false
 	}
 	return comment, true

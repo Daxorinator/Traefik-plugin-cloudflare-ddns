@@ -14,8 +14,32 @@ import (
 
 // zone is a Cloudflare zone.
 type zone struct {
-	ID   string `json:"id"`
-	Name string `json:"name"`
+	ID   string   `json:"id"`
+	Name string   `json:"name"`
+	Plan zonePlan `json:"plan"`
+}
+
+// zonePlan is a zone's Cloudflare plan. Cloudflare marks the field deprecated
+// without a replacement, so nothing may break when it is missing.
+type zonePlan struct {
+	LegacyID string `json:"legacy_id"` // free, pro, business or enterprise
+}
+
+// Cloudflare's limits on the length of a record comment, in characters.
+const (
+	freeCommentLength = 100
+	paidCommentLength = 500
+)
+
+// commentLimit is the longest comment a record in the zone can have. An
+// unknown plan gets the Free limit: a longer comment would be rejected
+// together with the DNS change it is part of.
+func (z zone) commentLimit() int {
+	switch strings.ToLower(z.Plan.LegacyID) {
+	case "pro", "business", "enterprise":
+		return paidCommentLength
+	}
+	return freeCommentLength
 }
 
 // dnsRecord is a Cloudflare DNS record.
