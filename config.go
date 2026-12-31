@@ -94,6 +94,9 @@ type CloudflareConfig struct {
 	// comment matches the format (or the default marker) are this instance's.
 	// Default: "managed-by=cfsync instance={instance}".
 	Comment string `json:"comment,omitempty" yaml:"comment,omitempty"`
+	// PreviousComments lists formats used before Comment was changed. Records
+	// matching one stay this instance's and are rewritten to Comment.
+	PreviousComments []string `json:"previousComments,omitempty" yaml:"previousComments,omitempty"`
 	// APIURL overrides the Cloudflare API base URL (for testing).
 	APIURL string `json:"apiUrl,omitempty" yaml:"apiUrl,omitempty"`
 }
@@ -234,6 +237,8 @@ type settings struct {
 	zones      map[string]bool
 	instanceID string
 	comment    *commentFormat
+	// previousComments are formats whose records are still owned.
+	previousComments []*commentFormat
 
 	ipv4       bool
 	ipv6       bool
@@ -399,6 +404,16 @@ func (c *Config) validate() (*settings, error) {
 	}
 	if s.comment, err = parseCommentFormat(c.Cloudflare.Comment, s.instanceID); err != nil {
 		return nil, fmt.Errorf("cloudflare.comment: %w", err)
+	}
+	for _, format := range c.Cloudflare.PreviousComments {
+		if strings.TrimSpace(format) == "" {
+			continue
+		}
+		cf, err := parseCommentFormat(format, s.instanceID)
+		if err != nil {
+			return nil, fmt.Errorf("cloudflare.previousComments: %w", err)
+		}
+		s.previousComments = append(s.previousComments, cf)
 	}
 
 	for _, src := range c.DDNS.IPSources {

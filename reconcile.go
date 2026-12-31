@@ -16,10 +16,22 @@ func ownerComment(instanceID string) string {
 }
 
 // isOwned reports whether a record was created (or adopted) by this instance:
-// its comment matches the configured format, or the default marker (records
-// written before the format was changed stay owned and are rewritten).
+// its comment has the default marker, or matches the configured format or a
+// previous one. Only the record types the plugin writes can be owned, so a
+// hand-made TXT or MX record is safe whatever its comment says.
 func isOwned(r dnsRecord, s *settings) bool {
-	return s.comment.owns(r.Comment, r.Name) || hasOwnerMarker(r, s.instanceID)
+	if !isAddressType(r.Type) {
+		return false
+	}
+	if hasOwnerMarker(r, s.instanceID) || s.comment.owns(r.Comment, r.Name) {
+		return true
+	}
+	for _, cf := range s.previousComments {
+		if cf.owns(r.Comment, r.Name) {
+			return true
+		}
+	}
+	return false
 }
 
 // hasOwnerMarker reports whether a record carries the default marker.
@@ -100,11 +112,12 @@ type planInput struct {
 	IngressLoaded bool
 }
 
-// planResult is the outcome of planning: DNS actions, and the ingress
-// changes when tunnel ingress is managed (nil otherwise).
+// planResult is the outcome of planning: DNS actions, the ingress changes when
+// tunnel ingress is managed (nil otherwise), and notes for the log.
 type planResult struct {
 	Actions []action
 	Ingress *ingressPlan
+	Notes   []string // messages to log that need no action
 }
 
 // plan computes the changes needed to make Cloudflare match the targets.
@@ -127,19 +140,18 @@ func plan(in planInput, s *settings) planResult {
 		}
 		keep[t.Host] = true
 
-		comment := s.comment.render(commentValues(t, s.instanceID))
-		if len(comment) > maxCommentLength {
-			res.Actions = append(res.Actions, action{Kind: actSkip, Host: t.Host,
-				Reason: fmt.Sprintf("comment %q is longer than Cloudflare's %d characters", comment, maxCommentLength)})
-			continue
-		}
-
 		z, ok := zoneFor(t.Host, in.Zones)
 		if !ok {
 			res.Actions = append(res.Actions, action{Kind: actSkip, Host: t.Host, Reason: "no matching Cloudflare zone"})
 			continue
 		}
 		records := in.Records[z.ID]
+
+		comment, fits := recordComment(t, s)
+		if !fits {
+			res.Notes = append(res.Notes, fmt.Sprintf("%s: cloudflare.comment gives more than %d characters; using %q instead",
+				t.Host, maxCommentLength, comment))
+		}
 
 		if t.Mode == modeDDNS {
 			res.Actions = append(res.Actions, planDDNS(t, z, records, in.IP, in.IP6, comment, s)...)
@@ -359,11 +371,17 @@ func hasWant(p *ingressPlan, host string) bool {
 
 func recordInSync(r, desired dnsRecord, s *settings) bool {
 	if !strings.EqualFold(r.Content, desired.Content) || r.Proxied != desired.Proxied ||
-		r.Comment != desired.Comment || !isOwned(r, s) {
+		!commentInSync(r, desired, s) {
 		return false
 	}
 	// Cloudflare ignores TTL on proxied records.
 	return desired.Proxied || r.TTL == desired.TTL
+}
+
+// commentInSync reports whether a record's comment can stay as it is. With the
+// default format, text added next to the marker by hand is left alone.
+func commentInSync(r, desired dnsRecord, s *settings) bool {
+	return r.Comment == desired.Comment || (s.comment.isDefault && hasOwnerMarker(r, s.instanceID))
 }
 
 func planPrune(in planInput, keep map[string]bool, s *settings) []action {

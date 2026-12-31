@@ -6,14 +6,16 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 )
 
-// defaultCommentFormat is the upstream ownership marker, so records created
-// before comments were configurable keep their exact comment.
-const defaultCommentFormat = "managed-by=cfsync instance={instance}"
+// defaultCommentFormat is the ownership marker used since v0.1.0, so records
+// created before comments were configurable keep their exact comment.
+const defaultCommentFormat = ownerTag + " instance={instance}"
 
-// maxCommentLength is Cloudflare's limit on Free zones; longer comments are
-// rejected by the API.
+// maxCommentLength is Cloudflare's limit, in characters, on Free zones; longer
+// comments are rejected by the API.
 const maxCommentLength = 100
 
 // Placeholders a comment format may use.
@@ -26,6 +28,12 @@ var commentFields = map[string]bool{
 	"mode":     true, // ddns or tunnel
 }
 
+// isFreeField reports whether a placeholder's value can't be known when
+// reading a record back, so any value has to be accepted.
+func isFreeField(name string) bool {
+	return name == "service" || name == "router" || name == "provider"
+}
+
 type commentPart struct {
 	literal string
 	field   string // set for a placeholder, empty for a literal
@@ -34,20 +42,20 @@ type commentPart struct {
 // commentFormat renders the comment of a managed record, and recognises the
 // comments of records this instance owns.
 type commentFormat struct {
-	parts []commentPart
-	// owner matches a rendered comment: placeholders become wildcards,
-	// except {instance}, which must be this instance's ID.
+	parts      []commentPart
+	instanceID string
+	isDefault  bool
+	// owner matches the comments of owned records. It is nil when the format
+	// uses {host}, because the pattern then depends on the record's name.
 	owner *regexp.Regexp
-	// hostGroups are the submatch indexes of {host} placeholders, which must
-	// equal the record's name.
-	hostGroups []int
 }
 
 func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
-	if strings.TrimSpace(format) == "" {
+	format = strings.TrimSpace(format)
+	if format == "" {
 		format = defaultCommentFormat
 	}
-	cf := &commentFormat{}
+	cf := &commentFormat{instanceID: instanceID, isDefault: format == defaultCommentFormat}
 	rest := format
 	for rest != "" {
 		open := strings.IndexByte(rest, '{')
@@ -70,39 +78,80 @@ func parseCommentFormat(format, instanceID string) (*commentFormat, error) {
 		rest = rest[open+end+1:]
 	}
 
-	hasInstance := false
-	var pattern strings.Builder
-	pattern.WriteString("^")
-	group := 0
+	hasInstance, hasHost := false, false
 	for _, p := range cf.parts {
-		switch p.field {
-		case "":
-			if strings.Contains(p.literal, "}") {
-				return nil, fmt.Errorf("unmatched '}' in %q", format)
-			}
-			pattern.WriteString(regexp.QuoteMeta(p.literal))
-		case "instance":
-			hasInstance = true
-			pattern.WriteString(regexp.QuoteMeta(instanceID))
-		default:
-			group++
-			pattern.WriteString("(.*)")
-			if p.field == "host" {
-				cf.hostGroups = append(cf.hostGroups, group)
-			}
+		if strings.Contains(p.literal, "}") {
+			return nil, fmt.Errorf("unmatched '}' in %q", format)
 		}
+		hasInstance = hasInstance || p.field == "instance"
+		hasHost = hasHost || p.field == "host"
 	}
-	pattern.WriteString("$")
 	if !hasInstance {
 		return nil, errors.New("must contain {instance}, so instances sharing an account don't claim each other's records")
 	}
+	if field := cf.touchesInstance(); field != "" {
+		return nil, fmt.Errorf("{instance} and {%s} need a space or '=' between them in %q, "+
+			"so instance \"a\" can't claim the records of \"a-b\"", field, format)
+	}
 
-	owner, err := regexp.Compile(pattern.String())
+	// Compile once even with {host}, so a bad pattern is a configuration error.
+	owner, err := cf.pattern("")
 	if err != nil {
 		return nil, err
 	}
-	cf.owner = owner
+	if !hasHost {
+		cf.owner = owner
+	}
 	return cf, nil
+}
+
+// touchesInstance returns a free placeholder that isn't separated from
+// {instance} by a space or '='. Neither can occur in an instance ID or in a
+// rendered value, so with one in between, {instance} only ever matches a whole
+// ID. {host} and {mode} are matched exactly and need no separator.
+func (cf *commentFormat) touchesInstance() string {
+	prev := "" // last {instance} or free placeholder without a separator since
+	for _, p := range cf.parts {
+		switch {
+		case p.field == "":
+			if strings.ContainsAny(p.literal, " =") {
+				prev = ""
+			}
+		case p.field == "instance":
+			if isFreeField(prev) {
+				return prev
+			}
+			prev = p.field
+		case isFreeField(p.field):
+			if prev == "instance" {
+				return p.field
+			}
+			prev = p.field
+		}
+	}
+	return ""
+}
+
+// pattern matches every comment this format can render for a record named host.
+func (cf *commentFormat) pattern(host string) (*regexp.Regexp, error) {
+	var b strings.Builder
+	b.WriteString("^")
+	for _, p := range cf.parts {
+		switch p.field {
+		case "":
+			b.WriteString(regexp.QuoteMeta(p.literal))
+		case "instance":
+			b.WriteString(regexp.QuoteMeta(cf.instanceID))
+		case "host":
+			b.WriteString("(?i:" + regexp.QuoteMeta(host) + ")")
+		case "mode":
+			b.WriteString("(?:" + modeDDNS + "|" + modeTunnel + ")")
+		default:
+			b.WriteString(`[^\s=]*`) // see cleanCommentValue
+		}
+	}
+	b.WriteString("$")
+	return regexp.Compile(b.String())
 }
 
 func knownCommentFields() string {
@@ -114,7 +163,7 @@ func knownCommentFields() string {
 	return strings.Join(names, " ")
 }
 
-// render fills in the placeholders. Fields missing from values render empty.
+// render fills in the placeholders.
 func (cf *commentFormat) render(values map[string]string) string {
 	var b strings.Builder
 	for _, p := range cf.parts {
@@ -130,16 +179,26 @@ func (cf *commentFormat) render(values map[string]string) string {
 // owns reports whether comment is one this format would write for a record
 // named name.
 func (cf *commentFormat) owns(comment, name string) bool {
-	m := cf.owner.FindStringSubmatch(comment)
-	if m == nil {
-		return false
-	}
-	for _, g := range cf.hostGroups {
-		if !strings.EqualFold(m[g], name) {
+	owner := cf.owner
+	if owner == nil {
+		var err error
+		if owner, err = cf.pattern(name); err != nil {
 			return false
 		}
 	}
-	return true
+	return owner.MatchString(comment)
+}
+
+// recordComment returns the comment for a target's records. If the configured
+// format gives one that is too long, it returns the default marker and false:
+// a comment must never keep a host from being published, and the marker is
+// always recognised as this instance's.
+func recordComment(t target, s *settings) (string, bool) {
+	comment := s.comment.render(commentValues(t, s.instanceID))
+	if !s.comment.isDefault && utf8.RuneCountInString(comment) > maxCommentLength {
+		return ownerComment(s.instanceID), false
+	}
+	return comment, true
 }
 
 // commentValues are the placeholder values for a target.
@@ -147,11 +206,26 @@ func commentValues(t target, instanceID string) map[string]string {
 	return map[string]string{
 		"instance": instanceID,
 		"host":     t.Host,
-		"service":  strings.Join(t.Services, ","),
-		"router":   strings.Join(t.Routers, ","),
-		"provider": strings.Join(t.Providers, ","),
+		"service":  cleanCommentValue(strings.Join(t.Services, ",")),
+		"router":   cleanCommentValue(strings.Join(t.Routers, ",")),
+		"provider": cleanCommentValue(strings.Join(t.Providers, ",")),
 		"mode":     t.Mode,
 	}
+}
+
+// cleanCommentValue replaces the characters that separate {instance} from
+// other values (see touchesInstance). An empty value becomes "-", so a comment
+// never starts or ends with a space.
+func cleanCommentValue(v string) string {
+	if v == "" {
+		return "-"
+	}
+	return strings.Map(func(r rune) rune {
+		if r == '=' || unicode.IsSpace(r) {
+			return '_'
+		}
+		return r
+	}, v)
 }
 
 // splitProviderName splits Traefik's "name@provider" form.

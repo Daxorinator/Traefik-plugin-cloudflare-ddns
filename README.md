@@ -43,8 +43,9 @@ be enabled (see [Setup](#setup)).
    - Hosts matching `exclude` are never touched.
    - Records are only changed or deleted if they carry this instance's comment: by default
      the marker `managed-by=cfsync instance=<instanceId>`, or the format set in
-     `cloudflare.comment` (see [Record comments](#record-comments)). An existing record pointing somewhere
-     else is left alone and logged, with a hint when it can be taken over:
+     `cloudflare.comment` (see [Record comments](#record-comments)). An existing record
+     pointing somewhere else is left alone and logged, with a hint when it can be taken
+     over:
      - `adopt: true` takes over existing address records (`A`/`AAAA`), replacing them
        with the tunnel `CNAME` for tunnel hosts, and `CNAME`s that already point at the
        tunnel.
@@ -68,7 +69,7 @@ be enabled (see [Setup](#setup)).
 If public-IP detection fails for one family, that family's records are left as they are
 until detection works again; the other family carries on.
 
-Cloudflare is only called when something changed (the host list, modes, or public IP),
+Cloudflare is only called when something changed (the host list, modes, comments, or public IP),
 when the last attempt failed, when a pending deletion is due, or every `verifyInterval`.
 
 ### Tunnel ingress rules
@@ -205,18 +206,35 @@ cloudflare:
 | `{host}` | The record's hostname |
 | `{mode}` | `ddns` or `tunnel` |
 
-Several values (a host served by more than one router) are joined with commas, sorted.
+Several values (a host served by more than one router) are joined with commas, sorted. In
+service, router and provider names, spaces and `=` are written as `_`; a missing value is
+written as `-`.
 
-- A record is this instance's when its comment fits the format, with `{instance}` equal
-  to this instance and `{host}` equal to the record's name; other placeholders match
-  anything. Requiring `{instance}` keeps instances sharing an account apart.
-- Records with the default marker stay owned after you change the format, and are
-  rewritten to the new comment on the next reconcile. So are records whose comment
-  changes because, say, a service was renamed.
-- Cloudflare limits comments to 100 characters on Free zones. A host whose comment would
-  be longer is skipped and logged.
-- Any record whose comment fits the format counts as this instance's, including one you
-  made by hand, so pick a format you wouldn't write yourself for other records.
+- **Ownership:** a record is this instance's when it is an `A`, `AAAA` or `CNAME` record
+  and its comment fits the format, with this instance's ID, the record's own hostname and
+  any service, router and provider. That includes records you made by hand, so pick a
+  format you wouldn't write yourself on other records.
+- **Several instances on one account:** use the same format on all of them, with different
+  `instanceId`s. `{instance}` must be separated from `{service}`, `{router}` and
+  `{provider}` by a space or `=`, so that instance `home` can't mistake the records of
+  `home-2` for its own. Formats like `{instance}-{service}` are rejected.
+- **Changing the format:** records with the default marker always stay owned and are
+  rewritten. When you change from one custom format to another, or back to the default,
+  list the old one in `cloudflare.previousComments` until the records have been rewritten.
+  Otherwise they count as someone else's and are neither updated nor pruned:
+
+  ```yaml
+  cloudflare:
+    comment: "{host} ({mode}) by {instance}"
+    previousComments:
+      - "{service} @ {instance}"
+  ```
+
+- **Updates:** a comment that changes, for example because a service was renamed, is
+  rewritten on the next poll. With the default format, text you add after the marker is
+  left alone until the record itself needs an update.
+- **Length:** Cloudflare limits comments to 100 characters on Free zones. A host whose
+  comment would be longer gets the default marker instead, and this is logged.
 
 ## Configuration
 
@@ -245,6 +263,7 @@ Several values (a host served by more than one router) are joined with commas, s
 | `cloudflare.accountId` | — | Account owning the tunnel (needed to manage ingress) |
 | `cloudflare.instanceId` | `traefik` | Ownership marker; use different values for several Traefik hosts on one account |
 | `cloudflare.comment` | `managed-by=cfsync instance={instance}` | Comment format for managed records; must contain `{instance}`. See [Record comments](#record-comments) |
+| `cloudflare.previousComments` | — | Earlier `cloudflare.comment` formats whose records are still this instance's |
 | `ddns.ipv4` | `true` | Publish `A` records |
 | `ddns.ipv6` | `false` | Publish `AAAA` records |
 | `ddns.ipSources` | ipify, AWS, ifconfig.me | Plain-text public-IPv4 URLs, tried in order |

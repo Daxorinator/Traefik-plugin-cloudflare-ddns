@@ -3,6 +3,7 @@ package cfsync
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestParseCommentFormat(t *testing.T) {
@@ -12,6 +13,11 @@ func TestParseCommentFormat(t *testing.T) {
 		"{instance} {service":  "unclosed '{'",
 		"{instance} service}":  "unmatched '}'",
 		"{instance} {Service}": "unknown placeholder {Service}",
+		// Without a separator, instance "a" would match "a-b"'s comments.
+		"{instance}-{service}":        "{instance} and {service} need a space",
+		"{router}/{instance}":         "{instance} and {router} need a space",
+		"{provider}{instance}":        "{instance} and {provider} need a space",
+		"{service}-{host}-{instance}": "{instance} and {service} need a space",
 	}
 	for format, want := range bad {
 		if _, err := parseCommentFormat(format, "astro"); err == nil || !strings.Contains(err.Error(), want) {
@@ -24,7 +30,7 @@ func TestParseCommentFormat(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := cf.render(map[string]string{"instance": "astro"}); got != ownerComment("astro") {
-		t.Errorf("default format renders %q, want the upstream marker %q", got, ownerComment("astro"))
+		t.Errorf("default format renders %q, want the default marker %q", got, ownerComment("astro"))
 	}
 }
 
@@ -133,13 +139,146 @@ func TestPlanCustomComment(t *testing.T) {
 		expect(t, got, "pending-delete gone.example.com "+testTarget)
 	})
 
-	t.Run("a comment over Cloudflare's limit skips the host", func(t *testing.T) {
-		long := strings.Repeat("s", 95)
-		_, got := runTunnelPlan(t, customComment, planInput{Targets: withServices(tunnelTargets("i.example.com"), long)})
-		if len(got) != 1 || !strings.HasPrefix(got[0], "skip i.example.com: comment ") || !strings.Contains(got[0], "longer than Cloudflare's 100 characters") {
-			t.Errorf("actions = %v", got)
+	t.Run("a comment over Cloudflare's limit falls back to the default marker", func(t *testing.T) {
+		in := planInput{Targets: withServices(tunnelTargets("i.example.com"), strings.Repeat("s", 95))}
+		res, got := runTunnelPlan(t, customComment, in)
+		expect(t, got, "create i.example.com "+testTarget)
+		if c := res.Actions[0].Record.Comment; c != ownerComment("astro") {
+			t.Errorf("comment = %q", c)
+		}
+		if len(res.Notes) != 1 || !strings.Contains(res.Notes[0], "more than 100 characters") {
+			t.Errorf("notes = %q", res.Notes)
+		}
+		in.Records = records(cname("i.example.com", ownerComment("astro")))
+		_, got = runTunnelPlan(t, customComment, in)
+		expect(t, got)
+	})
+
+	t.Run("the limit counts characters, not bytes", func(t *testing.T) {
+		svc := strings.Repeat("ü", 92) // 100 characters with " @ astro"
+		res, _ := runTunnelPlan(t, customComment, planInput{Targets: withServices(tunnelTargets("i.example.com"), svc)})
+		if c := res.Actions[0].Record.Comment; c != svc+" @ astro" {
+			t.Errorf("comment = %q", c)
 		}
 	})
+
+	t.Run("other record types are never owned", func(t *testing.T) {
+		txt := foreign("TXT", "note.example.com", "v=1")
+		txt.Comment = "verification @ astro"
+		mx := foreign("MX", "mx.example.com", "mail.example.org")
+		mx.Comment = ownerComment("astro")
+		_, got := runTunnelPlan(t, customComment, planInput{Discovered: 1, Records: records(txt, mx)})
+		expect(t, got)
+	})
+
+	t.Run("previous formats stay owned", func(t *testing.T) {
+		previous := func(c *Config) {
+			customComment(c)
+			c.Cloudflare.Comment = "" // back to the default
+			c.Cloudflare.PreviousComments = []string{"{host} by {instance}", "", "{service} @ {instance}"}
+		}
+		res, got := runTunnelPlan(t, previous, planInput{Targets: tunnelTargets("i.example.com"),
+			Records: records(cname("i.example.com", "i @ astro"), cname("gone.example.com", "gone.example.com by astro"),
+				cname("other.example.com", "i @ other"))})
+		expect(t, got, "update i.example.com "+testTarget, "pending-delete gone.example.com "+testTarget)
+		if c := res.Actions[0].Record.Comment; c != ownerComment("astro") {
+			t.Errorf("comment = %q", c)
+		}
+	})
+
+	t.Run("text added to the default marker is kept", func(t *testing.T) {
+		annotated := cname("i.example.com", ownerComment("traefik")+" used by Bob")
+		_, got := runTunnelPlan(t, nil, planInput{Targets: tunnelTargets("i.example.com"), Records: records(annotated)})
+		expect(t, got)
+	})
+}
+
+// Whatever the format and values, an instance must recognise its own comments
+// and no other instance's.
+func TestCommentOwnershipIsExact(t *testing.T) {
+	formats := []string{
+		"", "{instance}", "{service} @ {instance}", "{instance}: {service}", "{service}={instance}",
+		"{service} {instance} {router}", "{host}-{service} {instance}", "{service}.{host} {instance}",
+		"{host}-{instance}", "{instance}-{host}", "{mode}-{instance}", "{instance}{mode}",
+		"[{provider}] {instance} ({router}, {mode})",
+	}
+	instances := []string{"a", "b", "a-b", "b-a", "a-b-a", "a.b", "a,b", "ddns", "a-ddns", "tunnel-a"}
+	names := []string{"web", "my-app", "a", "b", "a-b", "x a y", "x=a", "a b", ""}
+
+	for _, format := range formats {
+		parsed := make(map[string]*commentFormat)
+		for _, id := range instances {
+			cf, err := parseCommentFormat(format, id)
+			if err != nil {
+				t.Fatalf("%q: %v", format, err)
+			}
+			parsed[id] = cf
+		}
+		for _, writer := range instances {
+			for i, name := range names {
+				tg := target{Host: "app.example.com", Mode: modeDDNS, Services: []string{name},
+					Routers: []string{names[len(names)-1-i] + "@docker"}, Providers: []string{"docker", "file"}}
+				comment := parsed[writer].render(commentValues(tg, writer))
+				if comment != strings.TrimSpace(comment) {
+					t.Errorf("%q renders %q with outer spaces", format, comment)
+				}
+				for _, reader := range instances {
+					if got := parsed[reader].owns(comment, tg.Host); got != (reader == writer) {
+						t.Errorf("format %q: instance %q owns %q of %q = %t", format, reader, comment, writer, got)
+					}
+				}
+			}
+		}
+	}
+}
+
+func withService(r router, service string) router {
+	r.Service = service
+	return r
+}
+
+func TestEndToEndComment(t *testing.T) {
+	e := newE2E(t, func(c *Config) {
+		c.Cloudflare.InstanceID = "astro"
+		c.Cloudflare.Comment = "{host}-{router} {service} @ {instance}"
+	})
+	comment := func(want string) {
+		t.Helper()
+		if got := e.cf.records("z1")[0].Comment; got != want {
+			t.Errorf("comment = %q, want %q", got, want)
+		}
+	}
+	app := rt("my-app@docker", "websecure", "Host(`app.example.com`)")
+	e.traefik.set(withService(app, "my-app"))
+	expect(t, e.tick(0), "create app.example.com 203.0.113.10")
+	comment("app.example.com-my-app@docker my-app @ astro")
+
+	// The record is recognised again: a verify changes nothing.
+	expect(t, e.tick(time.Hour))
+
+	// A renamed service is written on the next poll.
+	e.traefik.set(withService(app, "renamed@docker"))
+	expect(t, e.tick(30*time.Second), "update app.example.com 203.0.113.10")
+	comment("app.example.com-my-app@docker renamed @ astro")
+	expect(t, e.tick(30*time.Second))
+
+	// A comment that no longer fits must not hold back a new IP.
+	long := rt(strings.Repeat("x", 80)+"@docker", "websecure", "Host(`app.example.com`)")
+	e.traefik.set(withService(app, "renamed"), withService(long, "long"))
+	e.ip.set("203.0.113.99")
+	expect(t, e.tick(5*time.Minute), "update app.example.com 203.0.113.99")
+	comment(ownerComment("astro"))
+	if !strings.Contains(e.out.String(), "note: app.example.com: cloudflare.comment gives more than 100 characters") {
+		t.Errorf("fallback not logged:\n%s", e.out.String())
+	}
+
+	// Once it fits again the format is used, and the record is still pruned.
+	e.traefik.set(withService(app, "renamed"))
+	expect(t, e.tick(30*time.Second), "update app.example.com 203.0.113.99")
+	comment("app.example.com-my-app@docker renamed @ astro")
+	e.traefik.set(rt("web@docker", "websecure", "Host(`web.example.net`)"))
+	expect(t, e.tick(30*time.Second), "create web.example.net 203.0.113.99")
+	expect(t, e.tick(15*time.Minute), "delete app.example.com 203.0.113.99")
 }
 
 func TestCollectHostsServices(t *testing.T) {
@@ -170,6 +309,12 @@ func TestConfigRejectsBadComment(t *testing.T) {
 	c := testConfig()
 	c.Cloudflare.Comment = "{service} @ astro"
 	if _, err := c.validate(); err == nil || !strings.Contains(err.Error(), "cloudflare.comment") {
+		t.Errorf("validate() error = %v", err)
+	}
+
+	c = testConfig()
+	c.Cloudflare.PreviousComments = []string{"{instance}-{service}"}
+	if _, err := c.validate(); err == nil || !strings.Contains(err.Error(), "cloudflare.previousComments") {
 		t.Errorf("validate() error = %v", err)
 	}
 }
